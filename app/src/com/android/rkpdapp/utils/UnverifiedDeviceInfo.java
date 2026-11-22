@@ -48,6 +48,8 @@ public class UnverifiedDeviceInfo {
         Map unverifiedDeviceInfo = new Map();
         unverifiedDeviceInfo
                 .put(new UnicodeString("fingerprint"), new UnicodeString(Build.FINGERPRINT));
+        YasvaraRkpClaims.claims().forEach((key, value) -> unverifiedDeviceInfo
+                        .put(new UnicodeString(key), new UnicodeString(value)));
         if (Flags.reportDeviceReset() &&
                 mContext.isPresent() && deviceResetReported(mContext.get())) {
             unverifiedDeviceInfo.put(new UnicodeString("report_device_reset"), SimpleValue.TRUE);

@@ -34,6 +34,8 @@ import co.nstant.in.cbor.model.SimpleValue;
 import co.nstant.in.cbor.model.UnicodeString;
 import com.android.rkpd.flags.Flags;
 import com.android.rkpdapp.utils.UnverifiedDeviceInfo;
+import com.android.rkpdapp.utils.YasvaraRkpClaims;
+import java.util.Collections;
 import java.util.Optional;
 import org.junit.After;
 import org.junit.Before;
@@ -51,11 +53,13 @@ public class UnverifiedDeviceInfoTest {
     public void setUp() {
         mContext = ApplicationProvider.getApplicationContext();
         mContext.deleteFile("device_reset_sentinel");
+        YasvaraRkpClaims.sOverrideClaims = Collections.emptyMap();
     }
 
     @After
     public void tearDown() {
         mContext.deleteFile("device_reset_sentinel");
+        YasvaraRkpClaims.sOverrideClaims = null;
     }
 
     @Test
@@ -85,5 +89,24 @@ public class UnverifiedDeviceInfoTest {
         devInfo = udi.buildMap();
         assertEquals(1, devInfo.getKeys().size());
         assertNull(devInfo.get(new UnicodeString("report_device_reset")));
+    }
+
+    @Test
+    public void testBuildUnverifiedDeviceInfo_withYasvaraClaims() {
+        java.util.Map<String, String> claims = new java.util.LinkedHashMap<>();
+        claims.put("vb_state", "green");
+        claims.put("bootloader_state", "locked");
+        claims.put("vbmeta_digest", "ab".repeat(32));
+        YasvaraRkpClaims.sOverrideClaims = claims;
+        Map devInfo = new UnverifiedDeviceInfo(Optional.empty()).buildMap();
+        assertEquals(4, devInfo.getKeys().size());
+        assertEquals(MajorType.UNICODE_STRING,
+                devInfo.get(new UnicodeString("vb_state")).getMajorType());
+        assertEquals("green",
+                ((UnicodeString) devInfo.get(new UnicodeString("vb_state"))).getString());
+        assertEquals("locked",
+                ((UnicodeString) devInfo.get(new UnicodeString("bootloader_state"))).getString());
+        assertEquals("ab".repeat(32),
+                ((UnicodeString) devInfo.get(new UnicodeString("vbmeta_digest"))).getString());
     }
 }
