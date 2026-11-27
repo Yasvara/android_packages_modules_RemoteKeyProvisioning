@@ -68,10 +68,12 @@ public final class YasvaraRkpClaims {
     private static boolean isCanonicalDigest(String value) {
         int len;
         if (value == null || ((len = value.length()) != 64 && len != 128)) return false;
+        boolean nonZero = false;
         for (int i = 0; i < len; i++) {
             char c = value.charAt(i);
             if ((c < '0' || c > '9') && (c < 'a' || c > 'f')) return false;
+            if (c != '0') nonZero = true;
         }
-        return true;
+        return nonZero;
     }
 }
