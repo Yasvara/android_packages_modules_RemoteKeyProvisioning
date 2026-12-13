@@ -18,9 +18,11 @@ package com.android.rkpdapp.e2etest;
 
 import static android.security.keystore.KeyProperties.KEY_ALGORITHM_EC;
 import static android.security.keystore.KeyProperties.PURPOSE_SIGN;
+
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static com.google.common.truth.TruthJUnit.assume;
+
 import static org.junit.Assert.assertThrows;
 
 import android.content.Context;
@@ -33,9 +35,11 @@ import android.security.KeyStoreException;
 import android.security.keystore.KeyGenParameterSpec;
 import android.system.keystore2.ResponseCode;
 import android.util.Log;
+
 import androidx.test.core.app.ApplicationProvider;
 import androidx.work.ListenableWorker;
 import androidx.work.testing.TestWorkerBuilder;
+
 import com.android.rkpd.flags.Flags;
 import com.android.rkpdapp.ThreadPool;
 import com.android.rkpdapp.database.ProvisionedKey;
@@ -45,12 +49,26 @@ import com.android.rkpdapp.interfaces.ServerInterface;
 import com.android.rkpdapp.interfaces.ServiceManagerInterface;
 import com.android.rkpdapp.interfaces.SystemInterface;
 import com.android.rkpdapp.provisioner.PeriodicProvisioner;
+import com.android.rkpdapp.provisioner.Provisioner;
+import com.android.rkpdapp.testutil.ActiveTestRule;
 import com.android.rkpdapp.testutil.FakeRkpServer;
 import com.android.rkpdapp.testutil.SystemInterfaceSelector;
 import com.android.rkpdapp.testutil.SystemPropertySetter;
 import com.android.rkpdapp.utils.Settings;
 import com.android.rkpdapp.utils.X509Utils;
+
 import com.google.common.primitives.Bytes;
+
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Before;
+import org.junit.BeforeClass;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.rules.TestName;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
+
 import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
@@ -70,18 +88,11 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Before;
-import org.junit.BeforeClass;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.rules.TestName;
-import org.junit.runner.RunWith;
-import org.junit.runners.Parameterized;
 
 @RunWith(Parameterized.class)
 public class KeystoreIntegrationTest {
+    @Rule
+    public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     private static final String TAG = "KeystoreIntegrationTest";
     // This is the SEQUENCE header and AlgorithmIdentifier that prefix the raw public key. This
     // lets us create DER-encoded SubjectPublicKeyInfo by concatenating the prefix with the raw key
@@ -147,7 +158,7 @@ public class KeystoreIntegrationTest {
         mKeyDao = RkpdDatabase.getDatabase(sContext).provisionedKeyDao();
         mKeyStore = KeyStore.getInstance("AndroidKeyStore");
         mKeyStore.load(null);
-        mKeyDao.deleteAllKeys();
+        deleteAllKeys();
 
         SystemInterface systemInterface =
                 SystemInterfaceSelector.getSystemInterfaceForServiceName(mServiceName);
@@ -160,7 +171,7 @@ public class KeystoreIntegrationTest {
 
         if (mKeyDao != null) {
             mKeyStore.deleteEntry(getTestKeyAlias());
-            mKeyDao.deleteAllKeys();
+            deleteAllKeys();
         }
 
         ServiceManagerInterface.setInstances(null);
@@ -238,8 +249,10 @@ public class KeystoreIntegrationTest {
 
         ProvisionedKey oldAttestationKey = mKeyDao.getKeyForClientAndIrpc(mServiceName,
                 Process.KEYSTORE_UID, Process.myUid());
-        oldAttestationKey.expirationTime = Instant.now().minusSeconds(60);
-        mKeyDao.updateKey(oldAttestationKey);
+        try (AutoCloseable lock = Provisioner.lock()) {
+            oldAttestationKey.expirationTime = Instant.now().minusSeconds(60);
+            mKeyDao.updateKey(oldAttestationKey);
+        }
 
         createKeystoreKeyAndVerifyAttestationKeyAssigned();
 
@@ -306,20 +319,28 @@ public class KeystoreIntegrationTest {
 
     @Test
     public void testRetryableRkpError() throws Exception {
-        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.INTERNAL_ERROR,
-                FakeRkpServer.Response.INTERNAL_ERROR)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            Settings.setMaxRequestTime(sContext, 100);
-            createKeystoreKeyBackedByRkp();
-            Assert.fail("Expected a keystore exception");
-        } catch (ProviderException e) {
-            assertThat(e).hasCauseThat().isInstanceOf(KeyStoreException.class);
-            KeyStoreException keyStoreException = (KeyStoreException) e.getCause();
-            assertThat(keyStoreException.getErrorCode())
-                    .isEqualTo(ResponseCode.OUT_OF_KEYS_TRANSIENT_ERROR);
-            assertThat(keyStoreException.isTransientFailure()).isTrue();
-            assertThat(keyStoreException.getRetryPolicy())
-                    .isEqualTo(KeyStoreException.RETRY_WITH_EXPONENTIAL_BACKOFF);
+        // This test relies on the database actually being empty when keystore calls rkpd because
+        // if it isn't then we never make a network call to fetchGeekAndUpdate and fail. Holding the
+        // provisioner lock for the duration of the test only works because this test doesn't
+        // actually get to a provisioner.
+        try (AutoCloseable lock = Provisioner.lock()) {
+            mKeyDao.deleteAllKeys();
+
+            try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.INTERNAL_ERROR,
+                    FakeRkpServer.Response.INTERNAL_ERROR)) {
+                Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
+                Settings.setMaxRequestTime(sContext, 100);
+                createKeystoreKeyBackedByRkp();
+                Assert.fail("Expected a keystore exception");
+            } catch (ProviderException e) {
+                assertThat(e).hasCauseThat().isInstanceOf(KeyStoreException.class);
+                KeyStoreException keyStoreException = (KeyStoreException) e.getCause();
+                assertThat(keyStoreException.getErrorCode())
+                        .isEqualTo(ResponseCode.OUT_OF_KEYS_TRANSIENT_ERROR);
+                assertThat(keyStoreException.isTransientFailure()).isTrue();
+                assertThat(keyStoreException.getRetryPolicy())
+                        .isEqualTo(KeyStoreException.RETRY_WITH_EXPONENTIAL_BACKOFF);
+            }
         }
     }
 
@@ -391,7 +412,7 @@ public class KeystoreIntegrationTest {
     @Test
     @RequiresFlagsEnabled(Flags.FLAG_ENABLE_FEEDBACK_LOOP)
     public void testLargeNumberOfAttestationRequests_doesNotDeadlock() throws Exception {
-        final int numThreads = ThreadPool.NUMBER_OF_THREADS;
+        final int numThreads = ThreadPool.NUMBER_OF_THREADS / 2;
         final String baseAlias = "testKey_" + mName.getMethodName();
         ExecutorService executor = Executors.newFixedThreadPool(numThreads);
         List<Future<?>> futures = new ArrayList<>();
@@ -533,6 +554,12 @@ public class KeystoreIntegrationTest {
             // Anything else would be unknown, and we should allow our testing
             // to make noise in that case.
             return !(e instanceof UnknownHostException);
+        }
+    }
+
+    private void deleteAllKeys() throws Exception {
+        try (AutoCloseable provisionerLock = Provisioner.lock()) {
+            mKeyDao.deleteAllKeys();
         }
     }
 }

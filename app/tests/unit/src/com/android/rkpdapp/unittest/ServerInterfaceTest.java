@@ -18,6 +18,7 @@ package com.android.rkpdapp.unittest;
 
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+
 import static org.junit.Assert.assertThrows;
 import static org.mockito.Mockito.doReturn;
 
@@ -26,11 +27,9 @@ import android.platform.test.annotations.RequiresFlagsEnabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 import android.platform.test.flag.junit.DeviceFlagsValueProvider;
 import android.util.Base64;
+
 import androidx.test.core.app.ApplicationProvider;
-import co.nstant.in.cbor.CborDecoder;
-import co.nstant.in.cbor.model.DataItem;
-import co.nstant.in.cbor.model.Map;
-import co.nstant.in.cbor.model.UnicodeString;
+
 import com.android.rkpd.flags.Flags;
 import com.android.rkpdapp.ConfirmCertificates;
 import com.android.rkpdapp.ConfirmCertificates.Status;
@@ -39,9 +38,24 @@ import com.android.rkpdapp.RkpdException;
 import com.android.rkpdapp.interfaces.ServerInterface;
 import com.android.rkpdapp.interfaces.SystemInterface;
 import com.android.rkpdapp.metrics.ProvisioningAttempt;
+import com.android.rkpdapp.testutil.ActiveTestRule;
 import com.android.rkpdapp.testutil.FakeRkpServer;
 import com.android.rkpdapp.testutil.SystemPropertySetter;
+import com.android.rkpdapp.testutil.TestContextUtil;
 import com.android.rkpdapp.utils.Settings;
+
+import co.nstant.in.cbor.CborDecoder;
+import co.nstant.in.cbor.model.DataItem;
+import co.nstant.in.cbor.model.Map;
+import co.nstant.in.cbor.model.UnicodeString;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.Mockito;
+
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -51,49 +65,38 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.BeforeClass;
-import org.junit.Rule;
-import org.junit.Test;
-import org.mockito.ArgumentCaptor;
-import org.mockito.Mockito;
 
 public class ServerInterfaceTest {
+    @Rule public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     private static final Duration TIME_TO_REFRESH_HOURS = Duration.ofHours(2);
-    private static Context sContext;
+    private Context mContext;
     private ServerInterface mServerInterface;
 
     @Rule
     public final CheckFlagsRule mCheckFlagsRule = DeviceFlagsValueProvider.createCheckFlagsRule();
 
-    @BeforeClass
-    public static void init() {
-        sContext = Mockito.spy(ApplicationProvider.getApplicationContext());
-    }
-
     @Before
     public void setUp() {
-        Settings.clearPreferences(sContext);
-        mServerInterface = new ServerInterface(sContext, false);
-        Utils.mockConnectivityState(sContext, Utils.ConnectivityState.CONNECTED);
+        mContext =
+                TestContextUtil.createIsolatedContext(ApplicationProvider.getApplicationContext());
+        mServerInterface = new ServerInterface(mContext, false);
+        Utils.mockConnectivityState(mContext, Utils.ConnectivityState.CONNECTED);
     }
 
     @After
     public void tearDown() {
-        Settings.clearPreferences(sContext);
-        Mockito.reset(sContext);
+        TestContextUtil.cleanUp(ApplicationProvider.getApplicationContext());
     }
 
     @Test
     public void testRetryOnServerFailure() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.INTERNAL_ERROR,
                 FakeRkpServer.Response.INTERNAL_ERROR)) {
-            Settings.setDeviceConfig(sContext, 1 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
-            Settings.setMaxRequestTime(sContext, 100);
+            Settings.setMaxRequestTime(mContext, 100);
             GeekResponse ignored = mServerInterface.fetchGeek(
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
             assertWithMessage("Expected RkpdException.").fail();
         } catch (RkpdException e) {
             assertThat(e.getErrorCode()).isEqualTo(RkpdException.ErrorCode.HTTP_SERVER_ERROR);
@@ -106,10 +109,10 @@ public class ServerInterfaceTest {
         try (FakeRkpServer server = new FakeRkpServer(
                 FakeRkpServer.Response.FETCH_EEK_RKP_DISABLED,
                 FakeRkpServer.Response.INTERNAL_ERROR)) {
-            Settings.setDeviceConfig(sContext, 1 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
             GeekResponse response = mServerInterface.fetchGeek(
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(response.numExtraAttestationKeys).isEqualTo(0);
             assertThat(response.getChallenge()).isNotNull();
@@ -120,12 +123,12 @@ public class ServerInterfaceTest {
     @Test
     public void testFetchGeekRkpEnabled() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 1 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
             GeekResponse response = mServerInterface.fetchGeek(
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(response.numExtraAttestationKeys).isEqualTo(20);
             assertThat(response.getChallenge()).isNotNull();
@@ -162,20 +165,21 @@ public class ServerInterfaceTest {
         }
     }
 
+
     @Test
     public void testFetchGeekIncludesRequestId() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
             Settings.setDeviceConfig(
-                    sContext,
+                    mContext,
                     2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */,
                     server.getUrl());
             GeekResponse response =
                     mServerInterface.fetchGeekAndUpdate(
-                            ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                            ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(server.getCapturedUri()).contains(":fetchEekChain");
             assertThat(server.getCapturedParams()).containsKey("request_id");
@@ -192,15 +196,15 @@ public class ServerInterfaceTest {
     @Test
     public void testFetchKeyAndUpdate() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
             mServerInterface.fetchGeekAndUpdate(
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext)).isEqualTo(20);
-            assertThat(Settings.getExpiringBy(sContext)).isEqualTo(Duration.ofHours(72));
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext)).isEqualTo(20);
+            assertThat(Settings.getExpiringBy(mContext)).isEqualTo(Duration.ofHours(72));
         }
     }
 
@@ -213,29 +217,29 @@ public class ServerInterfaceTest {
                         FakeRkpServer.Response.SIGN_CERTS_OK_INVALID_CBOR,
                         FakeRkpServer.Response.INTERNAL_ERROR)) {
             final String badUrl = server.getUrl();
-            Settings.setDeviceConfig(sContext, 1, TIME_TO_REFRESH_HOURS, badUrl);
-            assertThat(Settings.getUrl(sContext)).isEqualTo(badUrl);
+            Settings.setDeviceConfig(mContext, 1, TIME_TO_REFRESH_HOURS, badUrl);
+            assertThat(Settings.getUrl(mContext)).isEqualTo(badUrl);
 
             ProvisioningAttempt metrics =
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             RkpdException e =
                     assertThrows(RkpdException.class, () -> mServerInterface.fetchGeek(metrics));
 
             assertThat(e.getErrorCode()).isEqualTo(RkpdException.ErrorCode.HTTP_SERVER_ERROR);
             assertThat(e).hasMessageThat().contains("Response failed to parse.");
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
         }
     }
 
     @Test
     public void testRequestSignedCertUnregistered() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_DEVICE_UNREGISTERED)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
             ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(
-                    sContext);
+                    mContext);
             mServerInterface.requestSignedCertificates(new byte[0], metrics,
                     "requestId", Optional.empty());
             assertWithMessage("Should fail due to unregistered device.").fail();
@@ -247,13 +251,13 @@ public class ServerInterfaceTest {
     @Test
     public void testRequestSignedCertClientError() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_USER_UNAUTHORIZED)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
-            Settings.setMaxRequestTime(sContext, 100);
+            Settings.setMaxRequestTime(mContext, 100);
             ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(
-                    sContext);
+                    mContext);
             mServerInterface.requestSignedCertificates(new byte[0], metrics,
                     "requestId", Optional.empty());
             assertWithMessage("Should fail due to client error.").fail();
@@ -267,15 +271,15 @@ public class ServerInterfaceTest {
     public void testRequestSignedCertCborErrorShouldConfirmCertificates() throws Exception {
         FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_INVALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK);
         Settings.setDeviceConfig(
-                sContext,
+                mContext,
                 2 /* extraKeys */,
                 TIME_TO_REFRESH_HOURS /* expiringBy */,
                 server.getUrl());
-        ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+        ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
         SystemInterface mockSystem = Mockito.mock(SystemInterface.class);
         doReturn("strongbox").when(mockSystem).getHalInstanceName();
 
@@ -299,12 +303,12 @@ public class ServerInterfaceTest {
     @Test
     public void testRequestSignedCertValid() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
             ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(
-                    sContext);
+                    mContext);
             List<byte[]> certChains = mServerInterface.requestSignedCertificates(new byte[0],
                     metrics, "requestId", Optional.empty());
             assertThat(certChains).isEmpty();
@@ -315,16 +319,16 @@ public class ServerInterfaceTest {
     @Test
     public void testDataBudgetEmptyFetchGeekNetworkConnected() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
 
             // Check the data budget in order to initialize a rolling window.
-            assertThat(Settings.hasErrDataBudget(sContext, null /* curTime */)).isTrue();
-            Settings.consumeErrDataBudget(sContext, Settings.FAILURE_DATA_USAGE_MAX);
+            assertThat(Settings.hasErrDataBudget(mContext, null /* curTime */)).isTrue();
+            Settings.consumeErrDataBudget(mContext, Settings.FAILURE_DATA_USAGE_MAX);
             ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(
-                    sContext);
+                    mContext);
 
             mServerInterface.fetchGeek(metrics);
             assertWithMessage("Network transaction should not have proceeded.").fail();
@@ -338,17 +342,17 @@ public class ServerInterfaceTest {
     @Test
     public void testNetworkDisconnected() throws Exception {
         try (FakeRkpServer server = new FakeRkpServer(
-                FakeRkpServer.Response.FETCH_EEK_OK,
+                FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 2 /* extraKeys */,
+            Settings.setDeviceConfig(mContext, 2 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */, server.getUrl());
 
             ProvisioningAttempt metrics = ProvisioningAttempt.createScheduledAttemptMetrics(
-                    sContext);
+                    mContext);
 
             // We are okay in mocking connectivity failure since network check is the first thing
             // to happen.
-            Utils.mockConnectivityState(sContext, Utils.ConnectivityState.DISCONNECTED);
+            Utils.mockConnectivityState(mContext, Utils.ConnectivityState.DISCONNECTED);
             mServerInterface.fetchGeek(metrics);
             assertWithMessage("Network transaction should not have proceeded.").fail();
         } catch (RkpdException e) {
@@ -504,15 +508,15 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesWarningDoesNotRetryOnServerFailure() throws Exception {
         FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.INTERNAL_ERROR);
         Settings.setDeviceConfig(
-                sContext,
+                mContext,
                 1 /* extraKeys */,
                 TIME_TO_REFRESH_HOURS /* expiringBy */,
                 server.getUrl());
-        Settings.setMaxRequestTime(sContext, 100);
+        Settings.setMaxRequestTime(mContext, 100);
         ConfirmCertificates confirmCertificates =
                 ConfirmCertificates.create(
                         "strongbox",
@@ -525,7 +529,7 @@ public class ServerInterfaceTest {
         mServerInterface.confirmCertificates(
                 confirmCertificates,
                 "requestId",
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
     }
 
     @Test
@@ -533,15 +537,15 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesErrorDoesNotRetryOnServerFailure() throws Exception {
         FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.INTERNAL_ERROR);
         Settings.setDeviceConfig(
-                sContext,
+                mContext,
                 1 /* extraKeys */,
                 TIME_TO_REFRESH_HOURS /* expiringBy */,
                 server.getUrl());
-        Settings.setMaxRequestTime(sContext, 100);
+        Settings.setMaxRequestTime(mContext, 100);
         ConfirmCertificates confirmCertificates =
                 ConfirmCertificates.create(
                         "strongbox",
@@ -554,7 +558,7 @@ public class ServerInterfaceTest {
         mServerInterface.confirmCertificates(
                 confirmCertificates,
                 "requestId",
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
     }
 
     @Test
@@ -563,21 +567,21 @@ public class ServerInterfaceTest {
             throws Exception {
         FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.INTERNAL_ERROR);
         Settings.setDeviceConfig(
-                sContext,
+                mContext,
                 1 /* extraKeys */,
                 TIME_TO_REFRESH_HOURS /* expiringBy */,
                 server.getUrl());
-        Settings.setMaxRequestTime(sContext, 100);
+        Settings.setMaxRequestTime(mContext, 100);
 
         // Does not throw.
         mServerInterface.confirmCertificates(
                 ConfirmCertificates.createSuccess("strongbox"),
                 "requestId",
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
     }
 
     @Test
@@ -585,11 +589,11 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesSuccessInstanceDoesNotResetDeviceConfig() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
             Settings.setDeviceConfig(
-                    sContext,
+                    mContext,
                     1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */,
                     server.getUrl());
@@ -598,15 +602,15 @@ public class ServerInterfaceTest {
             mServerInterface.confirmCertificates(
                     ConfirmCertificates.createSuccess("strongbox"),
                     "requestId",
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
             assertThat(server.getCapturedParams()).containsEntry("request_id", "requestId");
 
             // The device config should not be reset.
-            assertThat(Settings.getUrl(sContext)).isEqualTo(server.getUrl());
-            assertThat(Settings.getExpiringBy(sContext)).isEqualTo(TIME_TO_REFRESH_HOURS);
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext)).isEqualTo(1);
+            assertThat(Settings.getUrl(mContext)).isEqualTo(server.getUrl());
+            assertThat(Settings.getExpiringBy(mContext)).isEqualTo(TIME_TO_REFRESH_HOURS);
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext)).isEqualTo(1);
         }
     }
 
@@ -615,11 +619,11 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesWarningInstanceDoesNotResetDeviceConfig() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
             Settings.setDeviceConfig(
-                    sContext,
+                    mContext,
                     1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */,
                     server.getUrl());
@@ -633,15 +637,15 @@ public class ServerInterfaceTest {
                             new ConfirmCertificates.DerCertificateChains(new byte[] {1, 2, 3}),
                             Status.WARNING),
                     "requestId",
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
             assertThat(server.getCapturedParams()).containsEntry("request_id", "requestId");
 
             // The device config should not be reset.
-            assertThat(Settings.getUrl(sContext)).isEqualTo(server.getUrl());
-            assertThat(Settings.getExpiringBy(sContext)).isEqualTo(TIME_TO_REFRESH_HOURS);
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext)).isEqualTo(1);
+            assertThat(Settings.getUrl(mContext)).isEqualTo(server.getUrl());
+            assertThat(Settings.getExpiringBy(mContext)).isEqualTo(TIME_TO_REFRESH_HOURS);
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext)).isEqualTo(1);
         }
     }
 
@@ -650,11 +654,11 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesErrorInstanceResetsDeviceConfig() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
             Settings.setDeviceConfig(
-                    sContext,
+                    mContext,
                     1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */,
                     server.getUrl());
@@ -668,15 +672,15 @@ public class ServerInterfaceTest {
                             new ConfirmCertificates.DerCertificateChains(new byte[] {1, 2, 3}),
                             Status.ERROR),
                     "requestId",
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
 
             // The device config should be reset.
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
-            assertThat(Settings.getExpiringBy(sContext))
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getExpiringBy(mContext))
                     .isEqualTo(Duration.ofMillis(Settings.EXPIRING_BY_MS_DEFAULT));
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext))
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext))
                     .isEqualTo(Settings.EXTRA_SIGNED_KEYS_AVAILABLE_DEFAULT);
         }
     }
@@ -686,28 +690,28 @@ public class ServerInterfaceTest {
     public void testConfirmCertificatesInvalidServerResponseResetsDeviceConfig() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_INVALID_CBOR)) {
             Settings.setDeviceConfig(
-                    sContext,
+                    mContext,
                     1 /* extraKeys */,
                     TIME_TO_REFRESH_HOURS /* expiringBy */,
                     server.getUrl());
-            assertThat(Settings.getUrl(sContext)).isNotEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getUrl(mContext)).isNotEqualTo(Settings.getDefaultUrl());
 
             mServerInterface.confirmCertificates(
                     ConfirmCertificates.createSuccess("strongbox"),
                     "requestId",
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext));
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext));
 
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
 
             // Device config should be reset.
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
-            assertThat(Settings.getExpiringBy(sContext))
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getExpiringBy(mContext))
                     .isEqualTo(Duration.ofMillis(Settings.EXPIRING_BY_MS_DEFAULT));
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext))
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext))
                     .isEqualTo(Settings.EXTRA_SIGNED_KEYS_AVAILABLE_DEFAULT);
         }
     }
@@ -736,7 +740,7 @@ public class ServerInterfaceTest {
                 new Exception(longMessage, new Throwable(longCauseMessage)),
                 new ConfirmCertificates.DerCertificateChains(new byte[] {1, 2, 3}),
                 "requestId",
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext),
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext),
                 Status.WARNING);
 
         byte[] cborBytes = captor.getValue().buildCborBytes();
@@ -775,7 +779,7 @@ public class ServerInterfaceTest {
                 new Exception(longMessage, new Throwable(longCauseMessage)),
                 new ConfirmCertificates.DerCertificateChains(new byte[] {1, 2, 3}),
                 "requestId",
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext),
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext),
                 Status.ERROR);
 
         byte[] cborBytes = captor.getValue().buildCborBytes();
@@ -791,17 +795,17 @@ public class ServerInterfaceTest {
 
     @Test
     public void malformedUrlResetsConfig() throws Exception {
-        Settings.setMaxRequestTime(sContext, 100);
-        assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
+        Settings.setMaxRequestTime(mContext, 100);
+        assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
         final String badUrl = "bad url";
 
         // Override the default config.
-        Settings.setDeviceConfig(sContext, 1 /* extraKeys */,
+        Settings.setDeviceConfig(mContext, 1 /* extraKeys */,
                 TIME_TO_REFRESH_HOURS /* expiringBy */, badUrl);
-        assertThat(Settings.getUrl(sContext)).isEqualTo(badUrl);
+        assertThat(Settings.getUrl(mContext)).isEqualTo(badUrl);
 
         ProvisioningAttempt metrics =
-                ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+                ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
         RkpdException e =
                 assertThrows(
                         RkpdException.class, () -> mServerInterface.fetchGeek(metrics));
@@ -810,42 +814,42 @@ public class ServerInterfaceTest {
         assertThat(e).hasMessageThat().contains("Bad URL");
 
         // Verify that the config is reset to the default.
-        assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
+        assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
     }
 
     @Test
     public void httpClientErrorResetsConfigAfterMaxFailures() throws Exception {
         // Default config.
-        Settings.setMaxRequestTime(sContext, 100);
-        assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
+        Settings.setMaxRequestTime(mContext, 100);
+        assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
 
         // Override the default config with a URL that will return a 404.
         final String badUrl = "http://google.com/validUrlNonExistentPath";
-        Settings.setDeviceConfig(sContext, 1, TIME_TO_REFRESH_HOURS, badUrl);
-        assertThat(Settings.getUrl(sContext)).isEqualTo(badUrl);
+        Settings.setDeviceConfig(mContext, 1, TIME_TO_REFRESH_HOURS, badUrl);
+        assertThat(Settings.getUrl(mContext)).isEqualTo(badUrl);
 
         try (
             // These endpoints will not be called, but must be provided.
             FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
             ProvisioningAttempt metrics =
-                    ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+                    ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
 
             // First failure should not reset the config.
             assertThrows(RkpdException.class, () -> mServerInterface.fetchGeek(metrics));
-            assertThat(Settings.getUrl(sContext)).isEqualTo(badUrl);
+            assertThat(Settings.getUrl(mContext)).isEqualTo(badUrl);
 
             // Simulate a number of failures to reach the maximum.
             for (int i = 0; i < Settings.FAILURE_MAXIMUM-1; ++i) {
-                Settings.incrementFailureCounter(sContext);
+                Settings.incrementFailureCounter(mContext);
             }
 
             // The next request should reset the config.
             assertThrows(RkpdException.class, () -> mServerInterface.fetchGeek(metrics));
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
-            assertThat(Settings.getFailureCounter(sContext)).isEqualTo(0);
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getFailureCounter(mContext)).isEqualTo(0);
         }
     }
 }

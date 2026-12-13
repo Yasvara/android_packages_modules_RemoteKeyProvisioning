@@ -17,7 +17,9 @@
 package com.android.rkpdapp.unittest;
 
 import static com.android.rkpdapp.unittest.Utils.generateEcdsaKeyPair;
+
 import static com.google.common.truth.Truth.assertThat;
+
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.argThat;
@@ -30,16 +32,17 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 
 import android.content.Context;
+import android.os.Process;
 import android.os.RemoteException;
 import android.platform.test.annotations.RequiresFlagsDisabled;
 import android.platform.test.annotations.RequiresFlagsEnabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 import android.platform.test.flag.junit.DeviceFlagsValueProvider;
 import android.util.Base64;
+
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import co.nstant.in.cbor.model.Array;
-import co.nstant.in.cbor.model.ByteString;
+
 import com.android.rkpd.flags.Flags;
 import com.android.rkpdapp.GeekResponse;
 import com.android.rkpdapp.RkpdException;
@@ -49,12 +52,26 @@ import com.android.rkpdapp.database.RkpKey;
 import com.android.rkpdapp.database.RkpdDatabase;
 import com.android.rkpdapp.interfaces.SystemInterface;
 import com.android.rkpdapp.metrics.ProvisioningAttempt;
+import com.android.rkpdapp.provisioner.PeriodicProvisioner;
 import com.android.rkpdapp.provisioner.Provisioner;
+import com.android.rkpdapp.testutil.ActiveTestRule;
 import com.android.rkpdapp.testutil.FakeRkpServer;
+import com.android.rkpdapp.testutil.TestContextUtil;
 import com.android.rkpdapp.utils.CborUtils;
 import com.android.rkpdapp.utils.Settings;
 import com.android.rkpdapp.utils.X509Utils;
+
+import co.nstant.in.cbor.model.Array;
+import co.nstant.in.cbor.model.ByteString;
+
 import com.google.crypto.tink.subtle.Random;
+
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
 import java.security.InvalidAlgorithmParameterException;
 import java.security.KeyPair;
 import java.security.KeyStore;
@@ -64,22 +81,17 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
-import org.junit.After;
-import org.junit.Before;
-import org.junit.BeforeClass;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class ProvisionerTest {
+    @Rule public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     private static final byte[] FAKE_RKP_KEY_BLOB_1 = Random.randBytes(10);
     private static final byte[] FAKE_RKP_KEY_BLOB_2 = Random.randBytes(10);
     private static final byte[] FAKE_RKP_KEY_BLOB_3 = Random.randBytes(10);
     private static final Instant NOW = Instant.now().truncatedTo(ChronoUnit.SECONDS);
 
-    private static final RkpKey FAKE_RKP_KEY = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[2],
-            new Array(), "hal", new byte[3]);
+    private static final RkpKey FAKE_RKP_KEY =
+            new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[2], new Array(), "hal", new byte[3]);
 
     // The RKP certificate chains returned by the fake RKP server.
     private static final KeyPair ROOT_KEY;
@@ -104,41 +116,46 @@ public class ProvisionerTest {
         }
     }
 
-    private static Context sContext;
+    private Context mContext;
     private Provisioner mProvisioner;
     private ProvisionedKeyDao mKeyDao;
+    private AutoCloseable mPeriodicProvisionerLock;
 
     @Rule
     public final CheckFlagsRule mCheckFlagsRule = DeviceFlagsValueProvider.createCheckFlagsRule();
 
-    @BeforeClass
-    public static void init() {
-        sContext = ApplicationProvider.getApplicationContext();
-    }
-
     @Before
-    public void setUp() {
-        Settings.clearPreferences(sContext);
+    public void setUp() throws Exception {
+        mPeriodicProvisionerLock = PeriodicProvisioner.lock();
+        mContext =
+                TestContextUtil.createIsolatedContext(ApplicationProvider.getApplicationContext());
 
-        mKeyDao = RkpdDatabase.getDatabase(sContext).provisionedKeyDao();
-        mKeyDao.deleteAllKeys();
+        mKeyDao = RkpdDatabase.getDatabase(mContext).provisionedKeyDao();
+        try (AutoCloseable lock = Provisioner.lock()) {
+            mKeyDao.deleteAllKeys();
+        }
 
-        mProvisioner = new Provisioner(sContext, mKeyDao, false);
+        mProvisioner = new Provisioner(mContext, mKeyDao, false);
     }
 
     @After
-    public void tearDown() {
-        Settings.clearPreferences(sContext);
+    public void tearDown() throws Exception {
+        TestContextUtil.cleanUp(ApplicationProvider.getApplicationContext());
+
+        if (mPeriodicProvisionerLock != null) {
+            mPeriodicProvisionerLock.close();
+            mPeriodicProvisionerLock = null;
+        }
     }
 
     @Test
     @RequiresFlagsDisabled(Flags.FLAG_REPORT_DEVICE_RESET)
     public void testProvisionerUsesCorrectBatchSize_withoutReportDeviceReset() throws Exception {
-        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK,
+        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 20, Duration.ofDays(1), server.getUrl());
+            Settings.setDeviceConfig(mContext, 20, Duration.ofDays(1), server.getUrl());
             final int batchSize = 13;
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(batchSize).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -159,11 +176,11 @@ public class ProvisionerTest {
     @Test
     @RequiresFlagsEnabled(Flags.FLAG_REPORT_DEVICE_RESET)
     public void testProvisionerUsesCorrectBatchSize() throws Exception {
-        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK,
+        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 20, Duration.ofDays(1), server.getUrl());
+            Settings.setDeviceConfig(mContext, 20, Duration.ofDays(1), server.getUrl());
             final int batchSize = 13;
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(batchSize).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -183,10 +200,10 @@ public class ProvisionerTest {
 
     @Test
     public void testProvisionerHandlesExceptionOnGetBatchSize() throws Exception {
-        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK,
+        try (FakeRkpServer server = new FakeRkpServer(FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                 FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR)) {
-            Settings.setDeviceConfig(sContext, 20, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 20, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doThrow(new RemoteException()).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -274,7 +291,7 @@ public class ProvisionerTest {
         GeekResponse resp = new GeekResponse();
         resp.lastBadCertTimeStart = failureTimeStart;
         resp.lastBadCertTimeEnd = failureTimeEnd;
-        Settings.setLastBadCertTimeRange(sContext, failureTimeStart, failureTimeEnd);
+        Settings.setLastBadCertTimeRange(mContext, failureTimeStart, failureTimeEnd);
 
         mProvisioner.clearBadAttestationKeys(resp);
 
@@ -300,12 +317,12 @@ public class ProvisionerTest {
 
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
             // Need to provision 2 keys to match the 2 certs from the server
-            Settings.setDeviceConfig(sContext, 2, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 2, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
 
@@ -321,7 +338,7 @@ public class ProvisionerTest {
 
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName)
@@ -355,12 +372,12 @@ public class ProvisionerTest {
 
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
             // Need to provision 2 keys to match the 2 certs from the server
-            Settings.setDeviceConfig(sContext, 2, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 2, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
 
@@ -377,7 +394,7 @@ public class ProvisionerTest {
 
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName)
@@ -411,11 +428,11 @@ public class ProvisionerTest {
 
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 20, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 20, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -436,10 +453,10 @@ public class ProvisionerTest {
             // Verify that confirmCertificates was called and device config was reset since we sent
             // an error instance of ConfirmCertificates.
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
-            assertThat(Settings.getExpiringBy(sContext))
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getExpiringBy(mContext))
                     .isEqualTo(Duration.ofMillis(Settings.EXPIRING_BY_MS_DEFAULT));
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext))
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext))
                     .isEqualTo(Settings.EXTRA_SIGNED_KEYS_AVAILABLE_DEFAULT);
         }
     }
@@ -464,11 +481,11 @@ public class ProvisionerTest {
 
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 20, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 20, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -488,10 +505,10 @@ public class ProvisionerTest {
             // Verify that confirmCertificates was called and device config was reset since we sent
             // an error instance of ConfirmCertificates.
             assertThat(server.getCapturedUri()).contains(":confirmCertificates");
-            assertThat(Settings.getUrl(sContext)).isEqualTo(Settings.getDefaultUrl());
-            assertThat(Settings.getExpiringBy(sContext))
+            assertThat(Settings.getUrl(mContext)).isEqualTo(Settings.getDefaultUrl());
+            assertThat(Settings.getExpiringBy(mContext))
                     .isEqualTo(Duration.ofMillis(Settings.EXPIRING_BY_MS_DEFAULT));
-            assertThat(Settings.getExtraSignedKeysAvailable(sContext))
+            assertThat(Settings.getExtraSignedKeysAvailable(mContext))
                     .isEqualTo(Settings.EXTRA_SIGNED_KEYS_AVAILABLE_DEFAULT);
         }
     }
@@ -503,13 +520,13 @@ public class ProvisionerTest {
             throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            String initialUrl = Settings.getUrl(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            String initialUrl = Settings.getUrl(mContext);
 
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -521,7 +538,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName) {
@@ -546,13 +563,13 @@ public class ProvisionerTest {
             throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            String initialUrl = Settings.getUrl(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            String initialUrl = Settings.getUrl(mContext);
 
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -563,7 +580,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName) {
@@ -596,11 +613,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "hal",
@@ -614,7 +631,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
 
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
@@ -659,11 +676,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "hal",
@@ -676,7 +693,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
 
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
@@ -707,6 +724,63 @@ public class ProvisionerTest {
 
     @Test
     @RequiresFlagsEnabled({Flags.FLAG_ENABLE_FEEDBACK_LOOP, Flags.FLAG_REPORT_DEVICE_RESET})
+    public void testAttestationKeyMismatchTriggersConfirmCertificatesAndKeepsKeys()
+            throws Exception {
+        Array cborCertChains =
+                new Array()
+                        .add(new ByteString(ROOT_CERT.getEncoded())) // shared chain
+                        .add(
+                                new Array() // unique chains
+                                        .add(new ByteString(TEST_CERT_1.getEncoded())));
+        String base64Encoded =
+                Base64.encodeToString(CborUtils.encodeCbor(cborCertChains), Base64.DEFAULT);
+        FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
+        try (FakeRkpServer server =
+                new FakeRkpServer(
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
+                        signCertsResponse,
+                        FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
+            SystemInterface mockSystem = mock(SystemInterface.class);
+            doReturn(1).when(mockSystem).getBatchSize();
+            RkpKey rkpKey =
+                    new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "hal", RAW_PUBLIC_KEY1);
+            doReturn(rkpKey).when(mockSystem).generateKey(eq(atom));
+            doReturn(new byte[1])
+                    .when(mockSystem)
+                    .generateCsr(eq(atom), notNull(), notNull(), any(Context.class));
+            doReturn("strongbox").when(mockSystem).getHalInstanceName();
+
+            GeekResponse geekResponse = new GeekResponse();
+            geekResponse.setChallenge(new byte[1]);
+
+            X509Certificate mismatchedLeafCert =
+                    Utils.signPublicKey(TEST_KEY_2, generateEcdsaKeyPair().getPublic());
+
+            Provisioner testProvisioner =
+                    new Provisioner(mContext, mKeyDao, false) {
+                        @Override
+                        protected Certificate[] generateAttestationCertificate(
+                                KeyStore keystore, String keyAlias, String halInstanceName)
+                                throws RkpdException {
+                            assertThat(mKeyDao.getAllKeys()).isNotEmpty();
+                            // Generate mismatch by returning TEST_CERT_2 instead of TEST_CERT_1
+                            return new Certificate[] {mismatchedLeafCert, TEST_CERT_2, ROOT_CERT};
+                        }
+                    };
+
+            testProvisioner.provisionKeys(atom, mockSystem, geekResponse);
+
+            // Confirm that confirmCertificates was called.
+            assertThat(server.getCapturedUri()).contains(":confirmCertificates");
+            // Verify that the keys were not deleted.
+            assertThat(mKeyDao.getAllKeys()).isNotEmpty();
+        }
+    }
+
+    @Test
+    @RequiresFlagsEnabled({Flags.FLAG_ENABLE_FEEDBACK_LOOP, Flags.FLAG_REPORT_DEVICE_RESET})
     public void
         testGenerateAttestationCertificateTransientFailureTriggersConfirmCertificatesAndKeepsKeys()
             throws Exception {
@@ -721,11 +795,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "hal",
@@ -739,7 +813,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
 
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
@@ -777,11 +851,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "hal",
@@ -794,7 +868,7 @@ public class ProvisionerTest {
             geekResponse.setChallenge(new byte[1]);
 
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
@@ -822,13 +896,13 @@ public class ProvisionerTest {
             throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            String initialUrl = Settings.getUrl(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            String initialUrl = Settings.getUrl(mContext);
 
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -838,7 +912,7 @@ public class ProvisionerTest {
 
             GeekResponse geekResponse = new GeekResponse();
             geekResponse.setChallenge(new byte[1]);
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName)
@@ -863,13 +937,13 @@ public class ProvisionerTest {
             throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            String initialUrl = Settings.getUrl(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            String initialUrl = Settings.getUrl(mContext);
 
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(13).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -878,7 +952,7 @@ public class ProvisionerTest {
 
             GeekResponse geekResponse = new GeekResponse();
             geekResponse.setChallenge(new byte[1]);
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName)
@@ -912,11 +986,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "default",
@@ -931,7 +1005,7 @@ public class ProvisionerTest {
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
@@ -978,11 +1052,11 @@ public class ProvisionerTest {
         FakeRkpServer.Response signCertsResponse = new FakeRkpServer.Response(base64Encoded);
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         signCertsResponse,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             RkpKey rkpKey = new RkpKey(FAKE_RKP_KEY_BLOB_1, new byte[0], null, "default",
@@ -998,19 +1072,21 @@ public class ProvisionerTest {
             X509Certificate attestationLeafCert = Utils.signPublicKey(
                     TEST_KEY_1, generateEcdsaKeyPair().getPublic());
             Provisioner testProvisioner =
-                    new Provisioner(sContext, mKeyDao, false) {
+                    new Provisioner(mContext, mKeyDao, false) {
                         @Override
                         protected Certificate[] generateAttestationCertificate(
                                 KeyStore keystore, String keyAlias,
                                 String halInstanceName)
                                 throws RkpdException {
-                            // Before generating the attestation certificate, assign the key to a
-                            // fake client. This is to simulate the key being used by a client.
-                            ProvisionedKey key = mKeyDao.getOrAssignKey(
-                                    halInstanceName, Instant.now(), 123, 456);
+
+                            // Ensure that the provisioner has inserted a key into the DB and
+                            // assigned it to rkpd. Later, we'll ensure it was unassigned.
+                            List<ProvisionedKey> keys = mKeyDao.getAllKeys();
+                            assertThat(keys).hasSize(1);
+                            ProvisionedKey key = keys.get(0);
                             assertThat(key).isNotNull();
-                            assertThat(key.clientUid).isEqualTo(123);
-                            assertThat(key.keyId).isEqualTo(456);
+                            assertThat(key.clientUid).isEqualTo(Settings.KEYSTORE_SERVICE_UID);
+                            assertThat(key.keyId).isEqualTo(Process.myUid());
 
                             // Now, generate the attestation certificate. The second certificate
                             // in the chain is the RKP cert, which should be the same as the
@@ -1036,11 +1112,11 @@ public class ProvisionerTest {
             throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -1049,7 +1125,7 @@ public class ProvisionerTest {
 
             GeekResponse geekResponse = new GeekResponse();
             geekResponse.setChallenge(new byte[1]);
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName) {
@@ -1070,11 +1146,11 @@ public class ProvisionerTest {
     public void testGenerateAttestationCertificateNotCalledWhenFlagIsDisabled() throws Exception {
         try (FakeRkpServer server =
                 new FakeRkpServer(
-                        FakeRkpServer.Response.FETCH_EEK_OK,
+                        FakeRkpServer.Response.FETCH_EEK_OK_WITH_URL,
                         FakeRkpServer.Response.SIGN_CERTS_OK_VALID_CBOR,
                         FakeRkpServer.Response.CONFIRM_CERTS_OK)) {
-            Settings.setDeviceConfig(sContext, 1, Duration.ofDays(1), server.getUrl());
-            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(sContext);
+            Settings.setDeviceConfig(mContext, 1, Duration.ofDays(1), server.getUrl());
+            ProvisioningAttempt atom = ProvisioningAttempt.createScheduledAttemptMetrics(mContext);
             SystemInterface mockSystem = mock(SystemInterface.class);
             doReturn(1).when(mockSystem).getBatchSize();
             doReturn(FAKE_RKP_KEY).when(mockSystem).generateKey(eq(atom));
@@ -1084,7 +1160,7 @@ public class ProvisionerTest {
 
             GeekResponse geekResponse = new GeekResponse();
             geekResponse.setChallenge(new byte[1]);
-            Provisioner testProvisioner = new Provisioner(sContext, mKeyDao, false) {
+            Provisioner testProvisioner = new Provisioner(mContext, mKeyDao, false) {
                 @Override
                 protected Certificate[] generateAttestationCertificate(
                         KeyStore keystore, String keyAlias, String halInstanceName) {

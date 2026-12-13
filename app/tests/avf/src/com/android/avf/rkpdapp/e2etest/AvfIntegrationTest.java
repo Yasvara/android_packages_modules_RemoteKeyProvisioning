@@ -33,6 +33,8 @@ import com.android.rkpdapp.database.RkpdDatabase;
 import com.android.rkpdapp.interfaces.ServiceManagerInterface;
 import com.android.rkpdapp.interfaces.SystemInterface;
 import com.android.rkpdapp.provisioner.PeriodicProvisioner;
+import com.android.rkpdapp.provisioner.Provisioner;
+import com.android.rkpdapp.testutil.ActiveTestRule;
 import com.android.rkpdapp.testutil.SystemInterfaceSelector;
 import com.android.rkpdapp.utils.Settings;
 import com.android.rkpdapp.utils.X509Utils;
@@ -61,6 +63,8 @@ import java.util.concurrent.Executors;
  */
 @RunWith(BlockJUnit4ClassRunner.class)
 public class AvfIntegrationTest extends MicrodroidDeviceTestBase {
+    @Rule
+    public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     private static final String SERVICE_NAME = IRemotelyProvisionedComponent.DESCRIPTOR + "/avf";
 
     private ProvisionedKeyDao mKeyDao;
@@ -76,7 +80,9 @@ public class AvfIntegrationTest extends MicrodroidDeviceTestBase {
         mPeriodicProvisionerLock = PeriodicProvisioner.lock();
         Settings.clearPreferences(getContext());
         mKeyDao = RkpdDatabase.getDatabase(getContext()).provisionedKeyDao();
-        mKeyDao.deleteAllKeys();
+        try (AutoCloseable lock = Provisioner.lock()) {
+            mKeyDao.deleteAllKeys();
+        }
 
         mProvisioner =
                 TestWorkerBuilder.from(
@@ -94,7 +100,9 @@ public class AvfIntegrationTest extends MicrodroidDeviceTestBase {
     public void tearDown() throws Exception {
         ServiceManagerInterface.setInstances(null);
         if (mKeyDao != null) {
-            mKeyDao.deleteAllKeys();
+            try (AutoCloseable lock = Provisioner.lock()) {
+                mKeyDao.deleteAllKeys();
+            }
         }
         Settings.clearPreferences(getContext());
         if (mPeriodicProvisionerLock != null) {

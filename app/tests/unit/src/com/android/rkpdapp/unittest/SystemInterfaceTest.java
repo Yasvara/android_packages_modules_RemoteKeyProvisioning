@@ -17,8 +17,10 @@
 package com.android.rkpdapp.unittest;
 
 import static com.android.rkpdapp.unittest.Utils.generateEcdsaKeyPair;
+
 import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
+
 import static org.junit.Assert.fail;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -31,6 +33,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import android.content.Context;
 import android.hardware.security.keymint.DeviceInfo;
 import android.hardware.security.keymint.IRemotelyProvisionedComponent;
 import android.hardware.security.keymint.MacedPublicKey;
@@ -43,11 +46,10 @@ import android.platform.test.annotations.RequiresFlagsEnabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 import android.platform.test.flag.junit.DeviceFlagsValueProvider;
 import android.util.Base64;
+
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import co.nstant.in.cbor.CborBuilder;
-import co.nstant.in.cbor.CborEncoder;
-import co.nstant.in.cbor.CborException;
+
 import com.android.rkpd.flags.Flags;
 import com.android.rkpdapp.GeekResponse;
 import com.android.rkpdapp.RkpdException;
@@ -56,8 +58,23 @@ import com.android.rkpdapp.database.RkpKey;
 import com.android.rkpdapp.interfaces.ServiceManagerInterface;
 import com.android.rkpdapp.interfaces.SystemInterface;
 import com.android.rkpdapp.metrics.ProvisioningAttempt;
+import com.android.rkpdapp.testutil.ActiveTestRule;
+
+import co.nstant.in.cbor.CborBuilder;
+import co.nstant.in.cbor.CborEncoder;
+import co.nstant.in.cbor.CborException;
+
 import com.google.common.collect.ImmutableMap;
 import com.google.crypto.tink.subtle.Ed25519Sign;
+
+import org.junit.After;
+import org.junit.Assert;
+import org.junit.Assume;
+import org.junit.Before;
+import org.junit.Rule;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
 import java.security.KeyPair;
@@ -69,16 +86,11 @@ import java.util.Arrays;
 import java.util.Random;
 import java.util.Set;
 import java.util.stream.Collectors;
-import org.junit.After;
-import org.junit.Assert;
-import org.junit.Assume;
-import org.junit.Before;
-import org.junit.Rule;
-import org.junit.Test;
-import org.junit.runner.RunWith;
 
 @RunWith(AndroidJUnit4.class)
 public class SystemInterfaceTest {
+    @Rule
+    public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     // TODO: Change this to V3 once Server starts accepting CSR v2.
     private static final int INTERFACE_VERSION_V3 = 4;
     private static final String SERVICE = IRemotelyProvisionedComponent.DESCRIPTOR + "/default";
@@ -238,8 +250,9 @@ public class SystemInterfaceTest {
                 mockSystemInterface(
                         GeekResponse.EC_CURVE_P256, INTERFACE_VERSION_V2, mockedComponent);
 
+        Context context = ApplicationProvider.getApplicationContext();
         ProvisioningAttempt metrics = ProvisioningAttempt.createOutOfKeysAttemptMetrics(
-                ApplicationProvider.getApplicationContext(), SERVICE);
+                context, SERVICE);
         KeyPair eekEcdsaKeyPair = generateEcdsaKeyPair();
         ECPublicKey eekPubKey = (ECPublicKey) eekEcdsaKeyPair.getPublic();
         byte[] eekPub = Utils.getBytesFromP256PublicKey(eekPubKey);
@@ -249,7 +262,8 @@ public class SystemInterfaceTest {
         geekResponse.addGeek(GeekResponse.EC_CURVE_P256, eekChain);
         geekResponse.setChallenge(new byte[]{0x02});
 
-        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>());
+        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>(),
+                context);
         assertThat(csrTag).isNotEmpty();
         verify(mockedComponent, times(1)).generateCertificateRequest(anyBoolean(),
                 any(MacedPublicKey[].class), any(byte[].class), any(byte[].class),
@@ -265,8 +279,9 @@ public class SystemInterfaceTest {
                 mockSystemInterface(
                         GeekResponse.EC_CURVE_25519, INTERFACE_VERSION_V2, mockedComponent);
 
+        Context context = ApplicationProvider.getApplicationContext();
         ProvisioningAttempt metrics = ProvisioningAttempt.createOutOfKeysAttemptMetrics(
-                ApplicationProvider.getApplicationContext(), SERVICE);
+                context, SERVICE);
         GeekResponse geekResponse = new GeekResponse();
         byte[] eekPub = new byte[32];
         new Random().nextBytes(eekPub);
@@ -275,7 +290,8 @@ public class SystemInterfaceTest {
         geekResponse.addGeek(GeekResponse.EC_CURVE_25519, eekChain);
         geekResponse.setChallenge(new byte[]{0x02});
 
-        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>());
+        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>(),
+                context);
         assertThat(csrTag).isNotEmpty();
         verify(mockedComponent, times(1)).generateCertificateRequest(anyBoolean(),
                 any(MacedPublicKey[].class), any(byte[].class), any(byte[].class),
@@ -291,12 +307,14 @@ public class SystemInterfaceTest {
                 mockSystemInterface(
                         GeekResponse.EC_CURVE_25519, INTERFACE_VERSION_V3, mockedComponent);
 
+        Context context = ApplicationProvider.getApplicationContext();
         ProvisioningAttempt metrics = ProvisioningAttempt.createOutOfKeysAttemptMetrics(
-                ApplicationProvider.getApplicationContext(), SERVICE);
+                context, SERVICE);
         GeekResponse geekResponse = new GeekResponse();
         geekResponse.setChallenge(new byte[]{0x02});
 
-        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>());
+        byte[] csrTag = systemInterface.generateCsr(metrics, geekResponse, new ArrayList<>(),
+                context);
         assertThat(csrTag).isNotEmpty();
         verify(mockedComponent, never()).generateCertificateRequest(anyBoolean(),
                 any(MacedPublicKey[].class), any(byte[].class), any(byte[].class),

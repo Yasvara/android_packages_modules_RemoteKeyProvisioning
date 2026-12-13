@@ -17,20 +17,35 @@
 package com.android.rkpdapp.unittest;
 
 import static com.google.common.truth.Truth.assertThat;
+
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.eq;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.spy;
 
 import android.content.Context;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.os.Build;
-import android.os.SystemProperties;
 import android.platform.test.annotations.Presubmit;
 import android.platform.test.annotations.RequiresFlagsEnabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 import android.platform.test.flag.junit.DeviceFlagsValueProvider;
+
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+
+import com.android.rkpd.flags.Flags;
+import com.android.rkpdapp.RkpdException;
+import com.android.rkpdapp.testutil.ActiveTestRule;
+import com.android.rkpdapp.testutil.SystemPropertySetter;
+import com.android.rkpdapp.utils.CborUtils;
+import com.android.rkpdapp.utils.Settings;
+
 import co.nstant.in.cbor.CborBuilder;
 import co.nstant.in.cbor.CborDecoder;
 import co.nstant.in.cbor.CborEncoder;
@@ -41,21 +56,21 @@ import co.nstant.in.cbor.model.MajorType;
 import co.nstant.in.cbor.model.Map;
 import co.nstant.in.cbor.model.UnicodeString;
 import co.nstant.in.cbor.model.UnsignedInteger;
-import com.android.rkpd.flags.Flags;
-import com.android.rkpdapp.RkpdException;
-import com.android.rkpdapp.utils.CborUtils;
-import com.android.rkpdapp.utils.Settings;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.util.ArrayList;
-import java.util.List;
+
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
 @RunWith(AndroidJUnit4.class)
 public class CborUtilsTest {
+    @Rule
+    public final ActiveTestRule mActiveTestRule = new ActiveTestRule();
     private ByteArrayOutputStream mBaos;
 
     @Rule
@@ -222,44 +237,115 @@ public class CborUtilsTest {
         Context context = ApplicationProvider.getApplicationContext();
         Settings.generateAndSetId(context);
         final String hostname = "some-hostname.com";
-        SystemProperties.set("remote_provisioning.hostname", hostname);
+        try (SystemPropertySetter ignored = SystemPropertySetter.setHostname(hostname)) {
+            byte[] cbor = CborUtils.buildProvisioningInfo(context);
+            DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
 
-        byte[] cbor = CborUtils.buildProvisioningInfo(context);
-        DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
+            assertEquals(MajorType.MAP, dataItem.getMajorType());
+            Map info = (Map) dataItem;
 
-        assertEquals(MajorType.MAP, dataItem.getMajorType());
-        Map info = (Map) dataItem;
-
-        assertEquals(4, info.getKeys().size());
-        assertEquals(new UnicodeString(Build.FINGERPRINT),
-                info.get(new UnicodeString("fingerprint")));
-        assertEquals(new UnsignedInteger(Settings.getId(context)),
-                info.get(new UnicodeString("id")));
-        assertEquals(new UnsignedInteger(context.getApplicationInfo().compileSdkVersion),
-                info.get(new UnicodeString("version")));
-        assertEquals(new UnicodeString(hostname),
-                info.get(new UnicodeString("default_hostname")));
+            assertEquals(4, info.getKeys().size());
+            assertEquals(new UnicodeString(Build.FINGERPRINT),
+                    info.get(new UnicodeString("fingerprint")));
+            assertEquals(new UnsignedInteger(Settings.getId(context)),
+                    info.get(new UnicodeString("id")));
+            assertEquals(new UnicodeString(hostname),
+                    info.get(new UnicodeString("default_hostname")));
+            assertApexVersionIsCorrectlySet(info);
+        }
     }
 
     @Test
     public void testBuildProvisioningInfoNoHostname() throws CborException {
         Context context = ApplicationProvider.getApplicationContext();
         Settings.generateAndSetId(context);
-        SystemProperties.set("remote_provisioning.hostname", ""); // Clear.
+        try (SystemPropertySetter ignored = SystemPropertySetter.setHostname("")) {
+            byte[] cbor = CborUtils.buildProvisioningInfo(context);
+            DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
 
+            assertEquals(MajorType.MAP, dataItem.getMajorType());
+            Map info = (Map) dataItem;
+
+            assertEquals(3, info.getKeys().size());
+            assertEquals(
+                    new UnicodeString(Build.FINGERPRINT),
+                    info.get(new UnicodeString("fingerprint")));
+            assertEquals(
+                    new UnsignedInteger(Settings.getId(context)),
+                    info.get(new UnicodeString("id")));
+            assertNull(info.get(new UnicodeString("default_hostname")));
+            assertApexVersionIsCorrectlySet(info);
+        }
+    }
+
+    @Test
+    public void testBuildProvisioningInfo_correctApexVersion() throws Exception {
+        Context context = spy(ApplicationProvider.getApplicationContext());
+        PackageManager mockPackageManager = mock(PackageManager.class);
+        PackageInfo mockPackageInfo = new PackageInfo();
+        mockPackageInfo.setLongVersionCode(42L);
+
+        doReturn("com.android.rkpdapp").when(context).getPackageName();
+        doReturn(mockPackageManager).when(context).getPackageManager();
+        doReturn(mockPackageInfo)
+                .when(mockPackageManager)
+                .getPackageInfo(eq("com.android.rkpd"), eq(PackageManager.MATCH_APEX));
+
+        Settings.generateAndSetId(context);
         byte[] cbor = CborUtils.buildProvisioningInfo(context);
         DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
-
-        assertEquals(MajorType.MAP, dataItem.getMajorType());
         Map info = (Map) dataItem;
 
-        assertEquals(3, info.getKeys().size());
-        assertEquals(new UnicodeString(Build.FINGERPRINT),
-                info.get(new UnicodeString("fingerprint")));
-        assertEquals(new UnsignedInteger(Settings.getId(context)),
-                info.get(new UnicodeString("id")));
-        assertEquals(new UnsignedInteger(context.getApplicationInfo().compileSdkVersion),
-                info.get(new UnicodeString("version")));
-        assertNull(info.get(new UnicodeString("default_hostname")));
+        assertEquals(new UnsignedInteger(42), info.get(new UnicodeString("version")));
+    }
+
+    @Test
+    public void testBuildProvisioningInfo_noRkpdInPackageName() throws Exception {
+        // We expect this package name should trigger the fallback to compile SDK version
+        Context context = spy(ApplicationProvider.getApplicationContext());
+        doReturn("com.example.app").when(context).getPackageName();
+
+        Settings.generateAndSetId(context);
+        byte[] cbor = CborUtils.buildProvisioningInfo(context);
+        DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
+        Map info = (Map) dataItem;
+
+        long version =
+                ((UnsignedInteger) info.get(new UnicodeString("version")))
+                        .getValue()
+                        .longValue();
+        long compileSdk = context.getApplicationInfo().compileSdkVersion;
+        assertEquals(compileSdk * 10_000_000L, version);
+    }
+
+    @Test
+    public void testBuildProvisioningInfo_prebuiltApexVersion() throws Exception {
+        Context context = spy(ApplicationProvider.getApplicationContext());
+        PackageManager mockPackageManager = mock(PackageManager.class);
+        PackageInfo mockPackageInfo = new PackageInfo();
+        mockPackageInfo.setLongVersionCode(99L);
+
+        doReturn("com.prebuilt.android.rkpdapp").when(context).getPackageName();
+        doReturn(mockPackageManager).when(context).getPackageManager();
+        doReturn(mockPackageInfo)
+                .when(mockPackageManager)
+                .getPackageInfo(eq("com.prebuilt.android.rkpd"), eq(PackageManager.MATCH_APEX));
+
+        Settings.generateAndSetId(context);
+        byte[] cbor = CborUtils.buildProvisioningInfo(context);
+        DataItem dataItem = new CborDecoder(new ByteArrayInputStream(cbor)).decode().get(0);
+        Map info = (Map) dataItem;
+
+        assertEquals(new UnsignedInteger(99), info.get(new UnicodeString("version")));
+    }
+
+    private void assertApexVersionIsCorrectlySet(Map provisioningInfo) {
+        long version =
+                ((UnsignedInteger) provisioningInfo.get(new UnicodeString("version")))
+                        .getValue()
+                        .longValue();
+        // We expect the version to be 9 or 10 digits long.
+        assertThat(version).isAtLeast(100_000_000L);
+        assertThat(version).isLessThan(10_000_000_000L);
     }
 }
