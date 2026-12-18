@@ -19,6 +19,7 @@ package com.android.rkpdapp.interfaces;
 import android.annotation.TestApi;
 import android.hardware.security.keymint.IRemotelyProvisionedComponent;
 import android.os.ServiceManager;
+import android.os.SystemProperties;
 import android.util.Log;
 
 import java.util.Arrays;
@@ -73,7 +74,10 @@ public class ServiceManagerInterface {
         }
 
         String irpcInterface = IRemotelyProvisionedComponent.DESCRIPTOR;
+        boolean strongboxEnabled =
+                "1".equals(SystemProperties.get("persist.sys.yasvara.strongbox", "0"));
         return Arrays.stream(ServiceManager.getDeclaredInstances(irpcInterface))
+                .filter(x -> !"strongbox".equals(x) || strongboxEnabled)
                 .map(x -> {
                     String serviceName = irpcInterface + "/" + x;
                     return tryCreateSystemInterface(getBinder(serviceName), serviceName);
@@ -91,6 +95,10 @@ public class ServiceManagerInterface {
      * For testing purposes, the instances may be overridden by either setInstances or setBinders.
      */
     public static SystemInterface getInstance(String serviceName) {
+        if (serviceName.endsWith("/strongbox")
+                && !"1".equals(SystemProperties.get("persist.sys.yasvara.strongbox", "0"))) {
+            throw new UnsupportedOperationException(serviceName + " is disabled");
+        }
         if (sBinders != null) {
             if (sBinders.containsKey(serviceName)) {
                 return new SystemInterface(sBinders.get(serviceName), serviceName);
